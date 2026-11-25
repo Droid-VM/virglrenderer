@@ -410,6 +410,7 @@ struct kgsl_object {
    bool exportable : 1;
    bool is_shm     : 1; /* backing is a memfd (SHM blob) vs an imported dmabuf */
    bool arena_backed : 1;
+   bool pending_dmabuf_import : 1;
    /* GUEST-ALLOC: the guest owns the pages.  GEM_NEW only records iova/size/flags; the object
     * has no mem_id and no backing until get_blob() receives the VMM's dma-buf over those same
     * guest pages.  This inverts the host-allocating path, where the object is complete before
@@ -1536,6 +1537,25 @@ kgsl_object_create(uint32_t mem_id, int dmabuf_fd, uint32_t flags,
    return obj;
 }
 
+/* Attachment keeps the dma-buf alive. A context that only opens a shared
+ * resource need not establish a GPU mapping until it uses the object. */
+static bool
+kgsl_finish_dmabuf_import(struct kgsl_context *kctx, struct kgsl_object *obj)
+{
+   if (!obj->pending_dmabuf_import)
+      return true;
+
+   obj->mem_id = kgsl_import_dmabuf(kctx->base.fd, obj->dmabuf_fd, 0);
+   if (!obj->mem_id)
+      return false;
+
+   obj->base.handle = obj->mem_id;
+   obj->pending_dmabuf_import = false;
+   if (kgsl_diag_enabled())
+      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
+   return true;
+}
+
 static struct kgsl_object *
 kgsl_object_from_res_id(struct kgsl_context *kctx, uint32_t res_id)
 {
@@ -1560,6 +1580,12 @@ kgsl_renderer_free_object(struct drm_context *dctx, struct drm_object *dobj)
    /* Note: no explicit VBO unbind here (see kgsl_ccmd_gem_set_iova) — a bind
     * holds its own reference on the child, so pages stay mapped for any
     * in-flight submit until the guest reuses the VA. */
+
+   if (obj->pending_dmabuf_import) {
+      close(obj->dmabuf_fd);
+      free(obj);
+      return;
+   }
 
    /* Paged arena BO: bookkeeping + the stitched host view only. */
    if (!obj->mem_id) {
@@ -2190,6 +2216,9 @@ kgsl_ccmd_gem_set_iova(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
          goto out_error;
    }
 
+   if (!kgsl_finish_dmabuf_import(kctx, obj))
+      goto out_error;
+
    /* Paged arena BOs: re-stitch the same runs at the new iova (old ranges
     * stay until overwritten, per the no-unbind rule). */
    if (!obj->mem_id) {
@@ -2216,6 +2245,9 @@ out_error:
 static int
 kgsl_map_object(struct kgsl_context *kctx, struct kgsl_object *obj)
 {
+   if (!kgsl_finish_dmabuf_import(kctx, obj))
+      return -ENOMEM;
+
    if (obj->map)
       return 0;
 
@@ -2882,34 +2914,21 @@ kgsl_renderer_attach_resource(struct virgl_context *vctx, struct virgl_resource 
       return;
    }
 
-   /* Import an externally-created dmabuf (another context, or the display) so
-    * this context can reference it.  Its iova arrives later via GEM_SET_IOVA.
-    */
-   uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, fd, 0);
-   if (!mem_id) {
-      close(fd);
-      return;
-   }
-
-   if (kgsl_diag_enabled())
-      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
-
    off_t size = lseek(fd, 0, SEEK_END);
    if (size < 0) {
       drm_err("lseek failed: %s", strerror(errno));
-      kgsl_free_gpuobj(dctx->fd, mem_id);
       close(fd);
       return;
    }
 
    struct kgsl_object *nobj =
-      kgsl_object_create(mem_id, fd, 0, size, ALIGN_POT(size, getpagesize()));
+      kgsl_object_create(0, fd, 0, size, ALIGN_POT(size, getpagesize()));
    if (!nobj) {
-      kgsl_free_gpuobj(dctx->fd, mem_id);
       close(fd);
       return;
    }
 
+   nobj->pending_dmabuf_import = true;
    drm_context_object_set_res_id(dctx, &nobj->base, res->res_id);
 }
 

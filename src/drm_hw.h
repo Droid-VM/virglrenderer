@@ -52,6 +52,8 @@ struct virgl_renderer_capset_drm {
          uint32_t has_raytracing;  /* VIRTGPU_CAP_BOOL_x */
          uint32_t has_preemption;  /* VIRTGPU_CAP_BOOL_x */
          uint64_t uche_trap_base;
+         uint32_t backing_page_tag;
+         uint32_t backing_page_size;
       } msm;  /* context_type == VIRTGPU_DRM_CONTEXT_MSM */
       struct {
          uint32_t address32_hi;

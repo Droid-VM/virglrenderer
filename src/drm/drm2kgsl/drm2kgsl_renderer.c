@@ -3593,6 +3593,14 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
    capset->u.msm.uche_trap_base = g_uche_trap_base;
    capset->u.msm.has_preemption = VIRTGPU_CAP_BOOL_FALSE;
    capset->u.msm.has_raytracing = VIRTGPU_CAP_BOOL_FALSE;
+   /* Host udmabuf entries require host-page-aligned offsets and lengths. */
+   const long backing_page = sysconf(_SC_PAGESIZE);
+   _Static_assert(offsetof(struct virgl_renderer_capset_drm, u.msm.backing_page_tag) == 112,
+                  "guest backing capability wire offset");
+   if (backing_page == 4096 || backing_page == 16384 || backing_page == 65536) {
+      capset->u.msm.backing_page_tag = 0x31475042; /* BPG1 */
+      capset->u.msm.backing_page_size = backing_page;
+   }
 
    drm_log("gpu_id=%u chip_id=0x%" PRIx64 " va_start=0x%" PRIx64
            " va_size=0x%" PRIx64 " gmem_size=%u hbb=%u",

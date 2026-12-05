@@ -331,11 +331,11 @@ static struct {
  * An iPadOS render server at 2048x2732 held 1.8 of a 2GB slice at an idle home
  * screen, and the next BO its turnip made found no range: the device was lost.
  * A guest runs 5-15 GPU contexts at once; 32 leaves room and doubles the slice. */
-#define KGSL_VA_MAX_SLICES 64
+#define KGSL_VA_MAX_SLICES 128
 #define KGSL_VA_SLICES     32
 #define KGSL_VA_SLICE_MIN  (2ull << 30)
 static pthread_mutex_t g_va_slices_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_va_slices_used; /* bitmask; bit i = slice i in use */
+static uint64_t g_va_slices_used[KGSL_VA_MAX_SLICES / 64]; /* bitmask; bit i = slice i in use */
 static uint64_t g_va_slice_size;  /* per-context slice size (set at init) */
 static unsigned g_va_nslices;     /* number of slices carved (<= KGSL_VA_MAX_SLICES) */
 
@@ -512,9 +512,10 @@ kgsl_va_slice_claim(void)
 
    pthread_mutex_lock(&g_va_slices_lock);
    for (unsigned i = 0; i < g_va_nslices; i++) {
-      if (!(g_va_slices_used & (1ull << i))) {
-         idx = i;
-         g_va_slices_used |= 1ull << i;
+      uint64_t bit = 1ull << (i & 63u);
+      if (!(g_va_slices_used[i >> 6] & bit)) {
+         idx = (int)i;
+         g_va_slices_used[i >> 6] |= bit;
          break;
       }
    }
@@ -526,11 +527,11 @@ kgsl_va_slice_claim(void)
 static void
 kgsl_va_slice_release(struct kgsl_context *kctx)
 {
-   if (kctx->va_slice_idx < 0)
+   if (kctx->va_slice_idx < 0 || (unsigned)kctx->va_slice_idx >= KGSL_VA_MAX_SLICES)
       return;
 
    pthread_mutex_lock(&g_va_slices_lock);
-   g_va_slices_used &= ~(1ull << kctx->va_slice_idx);
+   g_va_slices_used[(unsigned)kctx->va_slice_idx >> 6] &= ~(1ull << ((unsigned)kctx->va_slice_idx & 63u));
    pthread_mutex_unlock(&g_va_slices_lock);
    kctx->va_slice_idx = -1;
 }
@@ -3035,6 +3036,16 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
     * allocate into. */
    {
       unsigned want = KGSL_VA_SLICES;
+      const char *env_slices = getenv("DRM2KGSL_VA_SLICES");
+      if (env_slices && env_slices[0]) {
+         char *end = NULL;
+         unsigned long parsed = strtoul(env_slices, &end, 10);
+         if (end != env_slices && *end == '\0' && parsed >= 1) {
+            if (parsed > KGSL_VA_MAX_SLICES)
+               parsed = KGSL_VA_MAX_SLICES;
+            want = (unsigned)parsed;
+         }
+      }
       uint64_t slice = g_va_size / want;
       if (slice < KGSL_VA_SLICE_MIN) {
          slice = KGSL_VA_SLICE_MIN;

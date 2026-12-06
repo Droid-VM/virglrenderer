@@ -34,6 +34,9 @@
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <linux/udmabuf.h>
+#include <dirent.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #endif
 
@@ -169,6 +172,129 @@ void virgl_renderer_resource_unref(uint32_t res_handle)
    virgl_resource_remove(res->res_id);
 }
 
+#define DROIDVM_THERMAL_CAPSET_MAGIC 0x54454D50u /* "TEMP" */
+
+struct droidvm_thermal_caps {
+   uint32_t magic;
+   uint32_t version;
+   int32_t gpu_temp_mc;
+   int32_t cpu_temp_mc;
+   uint32_t gpu_freq_khz;
+   uint32_t gpu_max_freq_khz;
+   uint32_t gpu_busy_pct;
+   int32_t soc_temp_mc;
+};
+
+#if defined(__linux__)
+static int droidvm_read_sysfs_i64(const char *path, int64_t *out)
+{
+   int fd = open(path, O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return -1;
+   char buf[64];
+   ssize_t n = read(fd, buf, sizeof(buf) - 1);
+   close(fd);
+   if (n <= 0)
+      return -1;
+   buf[n] = '\0';
+   char *end = NULL;
+   long long v = strtoll(buf, &end, 10);
+   if (end == buf)
+      return -1;
+   *out = (int64_t)v;
+   return 0;
+}
+
+static int32_t droidvm_norm_mc(int64_t raw)
+{
+   if (raw > -200 && raw < 300)
+      return (int32_t)(raw * 1000);
+   return (int32_t)raw;
+}
+
+static void droidvm_fill_thermal_caps(void *caps)
+{
+   static int scanned = 0;
+   static char cpu_paths[8][96];
+   static int cpu_count = 0;
+   static char gpu_fb_path[96] = { 0 };
+   static char soc_path[96] = { 0 };
+
+   if (!scanned) {
+      scanned = 1;
+      DIR *dir = opendir("/sys/class/thermal");
+      if (dir) {
+         struct dirent *de;
+         while ((de = readdir(dir)) != NULL) {
+            if (strncmp(de->d_name, "thermal_zone", 12) != 0)
+               continue;
+            char tpath[128], type[64];
+            snprintf(tpath, sizeof(tpath), "/sys/class/thermal/%s/type", de->d_name);
+            int fd = open(tpath, O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+               continue;
+            ssize_t n = read(fd, type, sizeof(type) - 1);
+            close(fd);
+            if (n <= 0)
+               continue;
+            type[n] = '\0';
+            while (n > 0 && (type[n - 1] == '\n' || type[n - 1] == '\r'))
+               type[--n] = '\0';
+
+            if ((strncmp(type, "cpuss-", 6) == 0 || strncmp(type, "cpu-", 4) == 0) &&
+                cpu_count < 8) {
+               snprintf(cpu_paths[cpu_count], sizeof(cpu_paths[0]),
+                        "/sys/class/thermal/%s/temp", de->d_name);
+               cpu_count++;
+            } else if (gpu_fb_path[0] == '\0' &&
+                       (strncmp(type, "gpuss-", 6) == 0 || strncmp(type, "gpu", 3) == 0)) {
+               snprintf(gpu_fb_path, sizeof(gpu_fb_path),
+                        "/sys/class/thermal/%s/temp", de->d_name);
+            } else if (soc_path[0] == '\0' &&
+                       (strcmp(type, "skin-msm-therm") == 0 || strcmp(type, "socd") == 0 ||
+                        strcmp(type, "ddr") == 0)) {
+               snprintf(soc_path, sizeof(soc_path),
+                        "/sys/class/thermal/%s/temp", de->d_name);
+            }
+         }
+         closedir(dir);
+      }
+   }
+
+   struct droidvm_thermal_caps out;
+   memset(&out, 0, sizeof(out));
+   out.magic = DROIDVM_THERMAL_CAPSET_MAGIC;
+   out.version = 1;
+
+   int64_t val = 0;
+   if (droidvm_read_sysfs_i64("/sys/class/kgsl/kgsl-3d0/temp", &val) == 0)
+      out.gpu_temp_mc = droidvm_norm_mc(val);
+   else if (gpu_fb_path[0] && droidvm_read_sysfs_i64(gpu_fb_path, &val) == 0)
+      out.gpu_temp_mc = droidvm_norm_mc(val);
+
+   int32_t max_cpu = 0;
+   for (int i = 0; i < cpu_count; i++) {
+      if (droidvm_read_sysfs_i64(cpu_paths[i], &val) == 0) {
+         int32_t mc = droidvm_norm_mc(val);
+         if (mc > max_cpu && mc < 150000)
+            max_cpu = mc;
+      }
+   }
+   out.cpu_temp_mc = max_cpu;
+
+   if (droidvm_read_sysfs_i64("/sys/class/kgsl/kgsl-3d0/gpuclk", &val) == 0 && val > 0)
+      out.gpu_freq_khz = (uint32_t)(val / 1000);
+   if (droidvm_read_sysfs_i64("/sys/class/kgsl/kgsl-3d0/max_gpuclk", &val) == 0 && val > 0)
+      out.gpu_max_freq_khz = (uint32_t)(val / 1000);
+   if (droidvm_read_sysfs_i64("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", &val) == 0 && val >= 0)
+      out.gpu_busy_pct = (uint32_t)val;
+   if (soc_path[0] && droidvm_read_sysfs_i64(soc_path, &val) == 0)
+      out.soc_temp_mc = droidvm_norm_mc(val);
+
+   memcpy(caps, &out, sizeof(out));
+}
+#endif
+
 void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
                               void *caps)
 {
@@ -183,6 +309,12 @@ void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
          vkr_adapter_get_capset(caps);
       break;
    case VIRGL_RENDERER_CAPSET_DRM:
+#if defined(__linux__)
+      if (version == DROIDVM_THERMAL_CAPSET_MAGIC) {
+         droidvm_fill_thermal_caps(caps);
+         break;
+      }
+#endif
       drm_renderer_capset(caps);
       break;
    default:

@@ -3044,8 +3044,10 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
       surf = NULL;
       for (i = 0; i < sub_ctx->nr_cbufs; i++) {
          if (sub_ctx->surf[i]) {
-            surf = sub_ctx->surf[i];
-            break;
+            if (sub_ctx->surf[i]->texture)
+               sub_ctx->surf[i]->texture->guest_2d_dirty = false;
+            if (!surf)
+               surf = sub_ctx->surf[i];
          }
       }
       if (surf == NULL) {
@@ -8464,6 +8466,10 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
 {
    void *data;
 
+   if (ctx == vrend_state.ctx0 && res->base.target == PIPE_TEXTURE_2D &&
+       info->level == 0 && res->iov && res->num_iovs > 0)
+      res->guest_2d_dirty = true;
+
    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
        has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
       return vrend_copy_iovec(iov, num_iovs, info->offset,
@@ -9032,6 +9038,26 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
                                             const struct iovec *iov, int num_iovs,
                                             const struct vrend_transfer_info *info)
 {
+   if (ctx == vrend_state.ctx0 && res->guest_2d_dirty &&
+       res->iov && res->num_iovs > 0 && res->iov != iov &&
+       res->base.target == PIPE_TEXTURE_2D && info->level == 0 &&
+       info->box->depth == 1 && res->base.nr_samples <= 1) {
+      uint32_t blsize = util_format_get_blocksize(res->base.format);
+      uint32_t src_stride = res->base.width0 * blsize;
+      uint64_t src_off = (uint64_t)info->box->y * src_stride + (uint64_t)info->box->x * blsize;
+      uint32_t send_size = util_format_get_nblocks(res->base.format, info->box->width,
+                                                   info->box->height) * blsize;
+      char *tmp = malloc(send_size);
+      if (tmp) {
+         read_transfer_data(res->iov, res->num_iovs, tmp, res->base.format,
+                            src_off, src_stride, 0, info->box, false);
+         write_transfer_data(&res->base, iov, num_iovs, tmp,
+                             info->stride, info->box, info->level, info->offset, false);
+         free(tmp);
+         return 0;
+      }
+   }
+
    if (is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
        (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY) && res->iov)) {
       return vrend_copy_iovec(res->iov, res->num_iovs, info->box->x,

@@ -4584,6 +4584,8 @@ int vrend_clear_texture(struct vrend_context* ctx,
       return EINVAL;
    }
 
+   res->guest_2d_dirty = false;
+
    enum virgl_formats fmt = res->base.format;
    format = tex_conv_table[fmt].glformat;
    type = tex_conv_table[fmt].gltype;
@@ -7041,6 +7043,7 @@ static void vrend_pipe_resource_detach_iov(struct pipe_resource *pres,
 
    res->iov = NULL;
    res->num_iovs = 0;
+   res->guest_2d_dirty = false;
 }
 
 static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct pipe_resource *pres,
@@ -8467,7 +8470,10 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
    void *data;
 
    if (ctx == vrend_state.ctx0 && res->base.target == PIPE_TEXTURE_2D &&
-       info->level == 0 && res->iov && res->num_iovs > 0)
+       info->level == 0 && res->iov && res->num_iovs > 0 && iov == res->iov &&
+       !util_format_is_compressed(res->base.format) &&
+       util_format_get_blockwidth(res->base.format) == 1 &&
+       util_format_get_blockheight(res->base.format) == 1)
       res->guest_2d_dirty = true;
 
    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
@@ -9041,20 +9047,45 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
    if (ctx == vrend_state.ctx0 && res->guest_2d_dirty &&
        res->iov && res->num_iovs > 0 && res->iov != iov &&
        res->base.target == PIPE_TEXTURE_2D && info->level == 0 &&
-       info->box->depth == 1 && res->base.nr_samples <= 1) {
-      uint32_t blsize = util_format_get_blocksize(res->base.format);
-      uint32_t src_stride = res->base.width0 * blsize;
-      uint64_t src_off = (uint64_t)info->box->y * src_stride + (uint64_t)info->box->x * blsize;
-      uint32_t send_size = util_format_get_nblocks(res->base.format, info->box->width,
-                                                   info->box->height) * blsize;
-      char *tmp = malloc(send_size);
-      if (tmp) {
-         read_transfer_data(res->iov, res->num_iovs, tmp, res->base.format,
-                            src_off, src_stride, 0, info->box, false);
-         write_transfer_data(&res->base, iov, num_iovs, tmp,
-                             info->stride, info->box, info->level, info->offset, false);
-         free(tmp);
-         return 0;
+       info->box->x >= 0 && info->box->y >= 0 &&
+       info->box->width > 0 && info->box->height > 0 &&
+       info->box->depth == 1 && res->base.nr_samples <= 1 &&
+       !util_format_is_compressed(res->base.format) &&
+       util_format_get_blockwidth(res->base.format) == 1 &&
+       util_format_get_blockheight(res->base.format) == 1) {
+      uint64_t blsize = util_format_get_blocksize(res->base.format);
+      uint64_t width0 = res->base.width0;
+      uint64_t box_x = (uint64_t)info->box->x;
+      uint64_t box_y = (uint64_t)info->box->y;
+      uint64_t box_w = (uint64_t)info->box->width;
+      uint64_t box_h = (uint64_t)info->box->height;
+      uint64_t src_stride = 0, y_off = 0, x_off = 0, src_off = 0;
+      uint64_t row_bytes = 0, send_size = 0, src_span = 0, src_end = 0;
+      uint64_t res_iov_size = (uint64_t)vrend_get_iovec_size(res->iov, res->num_iovs);
+      bool ok = blsize > 0 &&
+                !__builtin_mul_overflow(width0, blsize, &src_stride) &&
+                src_stride <= UINT32_MAX &&
+                !__builtin_mul_overflow(box_y, src_stride, &y_off) &&
+                !__builtin_mul_overflow(box_x, blsize, &x_off) &&
+                !__builtin_add_overflow(y_off, x_off, &src_off) &&
+                !__builtin_mul_overflow(box_w, blsize, &row_bytes) &&
+                !__builtin_mul_overflow(row_bytes, box_h, &send_size) &&
+                send_size > 0 && send_size <= SIZE_MAX && send_size <= UINT32_MAX &&
+                !__builtin_mul_overflow(box_h - 1, src_stride, &src_span) &&
+                !__builtin_add_overflow(src_span, row_bytes, &src_span) &&
+                !__builtin_add_overflow(src_off, src_span, &src_end) &&
+                src_end <= UINT32_MAX &&
+                src_end <= res_iov_size;
+      if (ok) {
+         char *tmp = calloc(1, (size_t)send_size);
+         if (tmp) {
+            read_transfer_data(res->iov, res->num_iovs, tmp, res->base.format,
+                               src_off, (uint32_t)src_stride, 0, info->box, false);
+            write_transfer_data(&res->base, iov, num_iovs, tmp,
+                                info->stride, info->box, info->level, info->offset, false);
+            free(tmp);
+            return 0;
+         }
       }
    }
 
@@ -9794,6 +9825,8 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
       return;
    }
 
+   dst_res->guest_2d_dirty = false;
+
    VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
                                    "To %s ms:%d [%d, %d, %d]\n",
                                    util_format_name(src_res->base.format), src_res->base.nr_samples,
@@ -10316,6 +10349,8 @@ void vrend_renderer_blit(struct vrend_context *ctx,
       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_FORMAT, info->dst.format);
       return;
    }
+
+   dst_res->guest_2d_dirty = false;
 
    if (info->render_condition_enable == false)
       vrend_pause_render_condition(ctx, true);

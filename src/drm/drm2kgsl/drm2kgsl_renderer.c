@@ -3037,19 +3037,25 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
    {
       unsigned want = KGSL_VA_SLICES;
       const char *env_slices = getenv("DRM2KGSL_VA_SLICES");
-      if (env_slices && env_slices[0]) {
+      if (env_slices && env_slices[0] >= '0' && env_slices[0] <= '9') {
          char *end = NULL;
+         errno = 0;
          unsigned long parsed = strtoul(env_slices, &end, 10);
-         if (end != env_slices && *end == '\0' && parsed >= 1) {
+         if (errno == 0 && end != env_slices && *end == '\0' && parsed >= 1) {
             if (parsed > KGSL_VA_MAX_SLICES)
                parsed = KGSL_VA_MAX_SLICES;
             want = (unsigned)parsed;
          }
       }
       uint64_t slice = g_va_size / want;
+      /* Align slice size down to 2 MiB so every va_slice_base stays page/2 MiB aligned
+       * even for non-power-of-2 slice counts (e.g., 48/60/96) and never hits BIND_RANGES EINVAL. */
+      slice &= ~((1ull << 21) - 1);
       if (slice < KGSL_VA_SLICE_MIN) {
          slice = KGSL_VA_SLICE_MIN;
          want = (unsigned)(g_va_size / slice);
+         if (want > KGSL_VA_MAX_SLICES)
+            want = KGSL_VA_MAX_SLICES;
       }
       if (want == 0) {
          drm_log("VA range 0x%" PRIx64 " too small for even one %lluGB slice",

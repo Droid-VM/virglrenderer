@@ -824,20 +824,32 @@ kgsl_import_dmabuf(int fd, int dmabuf_fd, uint32_t kgsl_flags)
 #define MADV_COLLAPSE 25
 #endif
 
-static pthread_once_t g_udmabuf_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_udmabuf_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_udmabuf_fd = -1;
-
-static void
-kgsl_udmabuf_open_once(void)
-{
-   g_udmabuf_fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-}
 
 static int
 kgsl_get_udmabuf_fd(void)
 {
-   pthread_once(&g_udmabuf_once, kgsl_udmabuf_open_once);
-   return g_udmabuf_fd;
+   int fd = p_atomic_read(&g_udmabuf_fd);
+   if (fd >= 0)
+      return fd;
+
+   pthread_mutex_lock(&g_udmabuf_lock);
+   fd = p_atomic_read(&g_udmabuf_fd);
+   if (fd < 0) {
+      int opened = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+      if (opened >= 0) {
+         p_atomic_set(&g_udmabuf_fd, opened);
+         fd = opened;
+      } else {
+         int saved_errno = errno;
+         pthread_mutex_unlock(&g_udmabuf_lock);
+         errno = saved_errno;
+         return -1;
+      }
+   }
+   pthread_mutex_unlock(&g_udmabuf_lock);
+   return fd;
 }
 /*
  * Allocate BO backing store that crosvm's GuestAccept share can actually pin.

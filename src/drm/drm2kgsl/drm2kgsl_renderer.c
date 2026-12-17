@@ -121,6 +121,7 @@ static uint64_t g_va_start;
 static uint64_t g_va_size;
 static uint64_t g_chip_id;
 static uint32_t g_gpu_id;
+static uint32_t g_max_freq;
 static uint32_t g_gmem_size;
 static uint64_t g_gmem_base;
 static uint32_t g_highest_bank_bit;
@@ -1726,6 +1727,7 @@ kgsl_msm_param(struct kgsl_context *kctx, uint32_t param)
    switch (param) {
    case MSM_PARAM_GPU_ID:      return g_gpu_id;
    case MSM_PARAM_CHIP_ID:     return g_chip_id;
+   case MSM_PARAM_MAX_FREQ:    return g_max_freq;
    case MSM_PARAM_GMEM_SIZE:   return g_gmem_size;
    case MSM_PARAM_GMEM_BASE:   return g_gmem_base;
    case MSM_PARAM_VA_START:    return kctx->va_slice_base;
@@ -1734,7 +1736,12 @@ kgsl_msm_param(struct kgsl_context *kctx, uint32_t param)
    case MSM_PARAM_HIGHEST_BANK_BIT: return g_highest_bank_bit;
    case MSM_PARAM_UCHE_TRAP_BASE:   return g_uche_trap_base;
    case MSM_PARAM_TIMESTAMP: {
-      /* Best-effort GPU timestamp; not all guests query this. */
+      /* Report a monotonic 19.2 MHz counter matching Adreno's always-on timer
+       * so freedreno GL_ARB_timer_query / glGetInteger64v(GL_TIMESTAMP) work. */
+      struct timespec ts;
+      if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+         return ((uint64_t)ts.tv_sec * 19200000ULL) +
+                ((uint64_t)ts.tv_nsec * 192ULL / 10000ULL);
       return 0;
    }
    default:
@@ -3644,6 +3651,21 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
                     sizeof(g_uche_trap_base)))
       g_uche_trap_base = 0x1fffffffff000ull; /* known hardcoded fallback */
 
+   /* Read host Adreno max GPU clock so guests (e.g. Mesa freedreno) see a
+    * non-zero MSM_PARAM_MAX_FREQ and enable GL_ARB_timer_query (OpenGL 4.6). */
+   g_max_freq = 0;
+   {
+      FILE *fp = fopen("/sys/class/kgsl/kgsl-3d0/max_gpuclk", "r");
+      if (fp) {
+         unsigned long long hz = 0;
+         if (fscanf(fp, "%llu", &hz) == 1 && hz > 0 && hz <= UINT32_MAX)
+            g_max_freq = (uint32_t)hz;
+         fclose(fp);
+      }
+      if (!g_max_freq)
+         g_max_freq = 1000000000u; /* 1 GHz fallback */
+   }
+
    /* Reserve the one global VBO covering the guest VA range and report its
     * base/size as va_start/va_size.  Keep it (and an fd to keep KGSL's
     * per-process memory alive) for the whole renderer lifetime; every context
@@ -3682,6 +3704,7 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
    capset->u.msm.va_start = g_va_start;
    capset->u.msm.va_size = g_va_size;
    capset->u.msm.gpu_id = g_gpu_id;
+   capset->u.msm.max_freq = g_max_freq;
    capset->u.msm.gmem_size = g_gmem_size;
    capset->u.msm.gmem_base = g_gmem_base;
    capset->u.msm.chip_id = g_chip_id;

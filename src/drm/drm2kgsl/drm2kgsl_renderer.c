@@ -812,10 +812,12 @@ kgsl_pwr_on_submit(int fd, uint32_t ctx_id)
       rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
       g_pwr_win_start_ns = now;
       g_pwr_win_subs = 0;
-   } else if (elapsed > 0) {
-      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
    } else {
-      rate = 0;
+      /* Divide by the full 250 ms window while accumulating so a 2-IB DWM
+       * repaint burst a few ms after window reset does not compute >250/s and
+       * false-trigger PWR_MAX on idle desktop.  Real 3D workloads still trip
+       * enter immediately once enough submits land inside the 250 ms window. */
+      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / KGSL_PWR_WIN_NS);
    }
 
    was_hot = g_pwr_hot;

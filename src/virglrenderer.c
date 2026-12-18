@@ -34,11 +34,21 @@
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <linux/udmabuf.h>
+#include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #endif
 
@@ -332,6 +342,1000 @@ static void droidvm_fill_thermal_caps(void *caps)
 
    memcpy(caps, &out, sizeof(out));
 }
+
+#define DROIDVM_BRIGHTNESS_MAGIC        0x42524748u /* "BRGH" */
+#define DROIDVM_BRIGHTNESS_GET_MAGIC    0x42524700u /* "BRG\0" */
+#define DROIDVM_BRIGHTNESS_SET_PREFIX   0x42525300u /* "BRS\0" | pct (0..100) */
+#define DROIDVM_BL_DEBOUNCE_MS          30
+#define DROIDVM_BL_CMD_TIMEOUT_MS       2000
+#define DROIDVM_BL_SOCK_TIMEOUT_MS      500
+#define DROIDVM_BL_RAMP_MIN_WAIT_MS     400
+#define DROIDVM_BL_RAMP_SETTLE_MS       2500
+#define DROIDVM_BL_RAMP_POLL_MS         200
+
+/* AOSP BrightnessUtils HLG perceptual slider constants */
+#define DROIDVM_HLG_R 0.5
+#define DROIDVM_HLG_A 0.17883277
+#define DROIDVM_HLG_B 0.28466892
+#define DROIDVM_HLG_C 0.55991073
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#ifndef DROIDVM_BL_CMD_PATH
+#define DROIDVM_BL_CMD_PATH "/system/bin/cmd"
+#endif
+#ifndef DROIDVM_BL_SYSFS_DIR
+#define DROIDVM_BL_SYSFS_DIR "/sys/class/backlight"
+#endif
+#ifndef DROIDVM_BL_LEDS_DIR
+#define DROIDVM_BL_LEDS_DIR "/sys/class/leds/lcd-backlight"
+#endif
+
+#if defined(HAVE_POSIX_SPAWN) || defined(__GLIBC__) || \
+    (defined(__BIONIC__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 28) || \
+    (defined(_POSIX_SPAWN) && (_POSIX_SPAWN > 0))
+#define DROIDVM_HAVE_POSIX_SPAWN 1
+#include <spawn.h>
+extern char **environ;
+#else
+#define DROIDVM_HAVE_POSIX_SPAWN 0
+#endif
+
+struct droidvm_brightness_caps {
+   uint32_t magic;
+   uint32_t supported;
+   uint32_t current_pct;
+   uint32_t raw_current;
+   uint32_t raw_max;
+};
+
+static pthread_mutex_t droidvm_bl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t droidvm_bl_cond;
+static int droidvm_bl_cond_ready = 0;
+static int droidvm_bl_scanned = 0;
+static int droidvm_bl_worker_started = 0;
+static pthread_t droidvm_bl_worker_tid;
+static int droidvm_bl_stop = 0;
+static int droidvm_bl_pending_pct = -1;
+static int droidvm_bl_last_set_pct = -1;
+static int64_t droidvm_bl_last_set_raw = -1;
+static int droidvm_bl_settling = 0;
+static char droidvm_bl_cur_path[PATH_MAX] = { 0 };
+static char droidvm_bl_power_path[PATH_MAX] = { 0 };
+static int64_t droidvm_bl_max = 0;
+static int droidvm_bl_cmd_probed = 0;
+static int droidvm_bl_cmd_has_unit_pct = 0;
+static int droidvm_bl_cmd_needs_id = 0; /* 0 = bare, 1 = --id <id> <val>, 2 = <val> --id <id> */
+
+static int droidvm_parse_bool_str(const char *s)
+{
+   if (!s)
+      return 0;
+   while (*s && isspace((unsigned char)*s))
+      s++;
+   size_t len = strlen(s);
+   while (len > 0 && isspace((unsigned char)s[len - 1]))
+      len--;
+   if (len == 1 && s[0] == '1')
+      return 1;
+   if (len == 2 && strncasecmp(s, "on", 2) == 0)
+      return 1;
+   if (len == 3 && strncasecmp(s, "yes", 3) == 0)
+      return 1;
+   if (len == 4 && strncasecmp(s, "true", 4) == 0)
+      return 1;
+   return 0;
+}
+
+static int droidvm_bl_env_enabled(void)
+{
+   return droidvm_parse_bool_str(getenv("DROIDVM_HOST_BRIGHTNESS"));
+}
+
+static int droidvm_bl_use_linear(void)
+{
+   return droidvm_parse_bool_str(getenv("DROIDVM_BRIGHTNESS_LINEAR"));
+}
+
+static void droidvm_bl_display_id(char *buf, size_t sz)
+{
+   const char *env = getenv("DROIDVM_BRIGHTNESS_DISPLAY_ID");
+   if (env && env[0] != '\0' && strlen(env) < sz) {
+      int all_digits = 1;
+      for (const char *p = env; *p; p++) {
+         if (!isdigit((unsigned char)*p)) {
+            all_digits = 0;
+            break;
+         }
+      }
+      if (all_digits) {
+         snprintf(buf, sz, "%s", env);
+         return;
+      }
+   }
+   snprintf(buf, sz, "0");
+}
+
+static int droidvm_bl_is_focused(void)
+{
+   const char *path = getenv("DROIDVM_BRIGHTNESS_FOCUS_FILE");
+   if (!path || path[0] == '\0')
+      return 1;
+   int fd = open(path, O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return 0;
+   char buf[32];
+   ssize_t n = read(fd, buf, sizeof(buf) - 1);
+   close(fd);
+   if (n <= 0)
+      return 0;
+   buf[n] = '\0';
+   return droidvm_parse_bool_str(buf);
+}
+
+static double droidvm_bl_pct_to_linear(int pct, int64_t max_val, int use_linear)
+{
+   if (pct < 0)
+      pct = 0;
+   if (pct > 100)
+      pct = 100;
+
+   double min_lin = (max_val > 0) ? (1.5 / (double)max_val) : 0.005;
+   if (min_lin < 0.001)
+      min_lin = 0.001;
+   if (min_lin > 0.05)
+      min_lin = 0.05;
+
+   double lin;
+   if (use_linear) {
+      lin = (double)pct / 100.0;
+   } else {
+      double n = (double)pct / 100.0;
+      double ret = (n <= DROIDVM_HLG_R)
+         ? ((n / DROIDVM_HLG_R) * (n / DROIDVM_HLG_R))
+         : (exp((n - DROIDVM_HLG_C) / DROIDVM_HLG_A) + DROIDVM_HLG_B);
+      lin = ret / 12.0;
+   }
+   if (lin < min_lin)
+      lin = min_lin;
+   if (lin > 1.0)
+      lin = 1.0;
+   return lin;
+}
+
+static uint32_t droidvm_bl_raw_to_pct(int64_t raw, int64_t max_val, int use_linear)
+{
+   if (max_val <= 0 || raw <= 0)
+      return 0u;
+   double lin = (double)raw / (double)max_val;
+   if (lin < 0.0)
+      lin = 0.0;
+   if (lin > 1.0)
+      lin = 1.0;
+
+   double gamma_val;
+   if (use_linear) {
+      gamma_val = lin;
+   } else {
+      double ret = lin * 12.0;
+      if (ret <= 1.0)
+         gamma_val = DROIDVM_HLG_R * sqrt(ret);
+      else
+         gamma_val = DROIDVM_HLG_A * log(ret - DROIDVM_HLG_B) + DROIDVM_HLG_C;
+   }
+
+   long pct = llround(gamma_val * 100.0);
+   if (pct < 0)
+      pct = 0;
+   if (pct > 100)
+      pct = 100;
+   return (uint32_t)pct;
+}
+
+static int droidvm_bl_panel_is_off(const char *path, const char *power_path)
+{
+   if (power_path && power_path[0] != '\0') {
+      int64_t bp = 0;
+      if (droidvm_read_sysfs_i64(power_path, &bp) == 0 && bp != 0)
+         return 1;
+   }
+   if (path && path[0] != '\0') {
+      int64_t raw = 0;
+      if (droidvm_read_sysfs_i64(path, &raw) == 0 && raw <= 0)
+         return 1;
+   }
+   return 0;
+}
+
+static void droidvm_bl_cond_init_locked(void)
+{
+   if (droidvm_bl_cond_ready)
+      return;
+   pthread_condattr_t attr;
+   pthread_condattr_init(&attr);
+   pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+   pthread_cond_init(&droidvm_bl_cond, &attr);
+   pthread_condattr_destroy(&attr);
+   droidvm_bl_cond_ready = 1;
+}
+
+static void droidvm_bl_cond_wait_ms_locked(int ms)
+{
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return;
+   ts.tv_sec += ms / 1000;
+   ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+   if (ts.tv_nsec >= 1000000000L) {
+      ts.tv_sec += 1;
+      ts.tv_nsec -= 1000000000L;
+   }
+   pthread_cond_timedwait(&droidvm_bl_cond, &droidvm_bl_lock, &ts);
+}
+
+static void droidvm_bl_scan_locked(void)
+{
+   if (droidvm_bl_scanned)
+      return;
+   droidvm_bl_scanned = 1;
+
+   DIR *dir = opendir(DROIDVM_BL_SYSFS_DIR);
+   if (dir) {
+      struct dirent *de;
+      char fallback_path[PATH_MAX] = { 0 };
+      char fallback_power[PATH_MAX] = { 0 };
+      int64_t fallback_max = 0;
+      while ((de = readdir(dir)) != NULL) {
+         if (de->d_name[0] == '.')
+            continue;
+         char mpath[PATH_MAX], bpath[PATH_MAX], ppath[PATH_MAX];
+         int mn = snprintf(mpath, sizeof(mpath), "%s/%s/max_brightness",
+                           DROIDVM_BL_SYSFS_DIR, de->d_name);
+         int bn = snprintf(bpath, sizeof(bpath), "%s/%s/brightness",
+                           DROIDVM_BL_SYSFS_DIR, de->d_name);
+         int pn = snprintf(ppath, sizeof(ppath), "%s/%s/bl_power",
+                           DROIDVM_BL_SYSFS_DIR, de->d_name);
+         if (mn < 0 || (size_t)mn >= sizeof(mpath) ||
+             bn < 0 || (size_t)bn >= sizeof(bpath) ||
+             pn < 0 || (size_t)pn >= sizeof(ppath))
+            continue;
+         int64_t mv = 0;
+         if (droidvm_read_sysfs_i64(mpath, &mv) != 0 || mv <= 0)
+            continue;
+         if (strcmp(de->d_name, "panel0-backlight") == 0) {
+            snprintf(droidvm_bl_cur_path, sizeof(droidvm_bl_cur_path), "%s", bpath);
+            snprintf(droidvm_bl_power_path, sizeof(droidvm_bl_power_path), "%s", ppath);
+            droidvm_bl_max = mv;
+            break;
+         }
+         if (fallback_path[0] == '\0') {
+            snprintf(fallback_path, sizeof(fallback_path), "%s", bpath);
+            snprintf(fallback_power, sizeof(fallback_power), "%s", ppath);
+            fallback_max = mv;
+         }
+      }
+      closedir(dir);
+      if (droidvm_bl_cur_path[0] == '\0' && fallback_path[0] != '\0') {
+         snprintf(droidvm_bl_cur_path, sizeof(droidvm_bl_cur_path), "%s", fallback_path);
+         snprintf(droidvm_bl_power_path, sizeof(droidvm_bl_power_path), "%s", fallback_power);
+         droidvm_bl_max = fallback_max;
+      }
+   }
+
+   if (droidvm_bl_cur_path[0] == '\0') {
+      char mpath[PATH_MAX], bpath[PATH_MAX], ppath[PATH_MAX];
+      int mn = snprintf(mpath, sizeof(mpath), "%s/max_brightness", DROIDVM_BL_LEDS_DIR);
+      int bn = snprintf(bpath, sizeof(bpath), "%s/brightness", DROIDVM_BL_LEDS_DIR);
+      int pn = snprintf(ppath, sizeof(ppath), "%s/bl_power", DROIDVM_BL_LEDS_DIR);
+      int64_t mv = 0;
+      if (mn > 0 && (size_t)mn < sizeof(mpath) &&
+          bn > 0 && (size_t)bn < sizeof(bpath) &&
+          droidvm_read_sysfs_i64(mpath, &mv) == 0 && mv > 0) {
+         snprintf(droidvm_bl_cur_path, sizeof(droidvm_bl_cur_path), "%s", bpath);
+         if (pn > 0 && (size_t)pn < sizeof(ppath))
+            snprintf(droidvm_bl_power_path, sizeof(droidvm_bl_power_path), "%s", ppath);
+         droidvm_bl_max = mv;
+      }
+   }
+}
+
+static int droidvm_bl_sock_request(const char *sock_path, const char *req,
+                                   char *resp, size_t resp_sz)
+{
+   if (!sock_path || sock_path[0] == '\0')
+      return -1;
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   size_t path_len = strlen(sock_path);
+   if (path_len >= sizeof(addr.sun_path))
+      return -1;
+   addr.sun_family = AF_UNIX;
+   memcpy(addr.sun_path, sock_path, path_len + 1);
+
+   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return -1;
+
+   struct timeval tv;
+   tv.tv_sec = DROIDVM_BL_SOCK_TIMEOUT_MS / 1000;
+   tv.tv_usec = (DROIDVM_BL_SOCK_TIMEOUT_MS % 1000) * 1000;
+   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+   if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      close(fd);
+      return -1;
+   }
+
+   size_t req_len = strlen(req);
+   size_t sent = 0;
+   while (sent < req_len) {
+      ssize_t w = send(fd, req + sent, req_len - sent, MSG_NOSIGNAL);
+      if (w < 0) {
+         if (errno == EINTR)
+            continue;
+         close(fd);
+         return -1;
+      }
+      sent += (size_t)w;
+   }
+   shutdown(fd, SHUT_WR);
+
+   size_t got = 0;
+   if (resp && resp_sz > 1) {
+      while (got + 1 < resp_sz) {
+         ssize_t r = recv(fd, resp + got, resp_sz - 1 - got, 0);
+         if (r < 0) {
+            if (errno == EINTR)
+               continue;
+            break;
+         }
+         if (r == 0)
+            break;
+         got += (size_t)r;
+         if (memchr(resp, '\n', got) != NULL)
+            break;
+      }
+      resp[got] = '\0';
+   }
+   close(fd);
+   return got > 0 ? 0 : -1;
+}
+
+static int droidvm_bl_apply_sock(const char *sock_path, int pct)
+{
+   char req[32], resp[64];
+   snprintf(req, sizeof(req), "SET %d\n", pct);
+   if (droidvm_bl_sock_request(sock_path, req, resp, sizeof(resp)) != 0)
+      return -1;
+   return (strncmp(resp, "OK", 2) == 0) ? 0 : -1;
+}
+
+static int droidvm_bl_query_sock_pct(const char *sock_path, uint32_t *pct_out)
+{
+   char resp[64];
+   if (droidvm_bl_sock_request(sock_path, "GET\n", resp, sizeof(resp)) != 0)
+      return -1;
+   if (strncmp(resp, "OK ", 3) != 0)
+      return -1;
+   char *end = NULL;
+   long v = strtol(resp + 3, &end, 10);
+   if (end == resp + 3 || v < 0 || v > 100)
+      return -1;
+   *pct_out = (uint32_t)v;
+   return 0;
+}
+
+static int droidvm_bl_stop_requested(void)
+{
+   return __atomic_load_n(&droidvm_bl_stop, __ATOMIC_ACQUIRE) != 0;
+}
+
+#if DROIDVM_HAVE_POSIX_SPAWN
+static void droidvm_bl_close_non_cloexec_fds(posix_spawn_file_actions_t *fa, int keep_fd)
+{
+   DIR *dir = opendir("/proc/self/fd");
+   if (dir) {
+      int dfd = dirfd(dir);
+      struct dirent *de;
+      while ((de = readdir(dir)) != NULL) {
+         if (!isdigit((unsigned char)de->d_name[0]))
+            continue;
+         char *end = NULL;
+         long fd_val = strtol(de->d_name, &end, 10);
+         if (!end || *end != '\0' || fd_val <= 2 || fd_val > INT_MAX)
+            continue;
+         int fd = (int)fd_val;
+         if (fd == dfd || fd == keep_fd)
+            continue;
+         int flags = fcntl(fd, F_GETFD);
+         if (flags >= 0 && !(flags & FD_CLOEXEC))
+            posix_spawn_file_actions_addclose(fa, fd);
+      }
+      closedir(dir);
+      return;
+   }
+
+   for (int fd = 3; fd < 1024; fd++) {
+      if (fd == keep_fd)
+         continue;
+      int flags = fcntl(fd, F_GETFD);
+      if (flags >= 0 && !(flags & FD_CLOEXEC))
+         posix_spawn_file_actions_addclose(fa, fd);
+   }
+}
+
+static void droidvm_bl_drain_pipe(int fd, char *buf, size_t cap_sz, size_t *got)
+{
+   if (fd < 0 || !buf || cap_sz <= 1 || !got)
+      return;
+   while (*got + 1 < cap_sz) {
+      ssize_t n = read(fd, buf + *got, cap_sz - 1 - *got);
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         break;
+      }
+      if (n == 0)
+         break;
+      *got += (size_t)n;
+   }
+   buf[*got] = '\0';
+}
+
+static int droidvm_bl_spawn_cmd(char *const argv[], char *cap_buf, size_t cap_sz)
+{
+   if (access(DROIDVM_BL_CMD_PATH, X_OK) != 0)
+      return -1;
+
+   int pfd[2] = { -1, -1 };
+   if (cap_buf && cap_sz > 1) {
+      cap_buf[0] = '\0';
+      if (pipe2(pfd, O_CLOEXEC) != 0)
+         return -1;
+      int fl = fcntl(pfd[0], F_GETFL);
+      if (fl >= 0)
+         fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+   }
+
+   posix_spawnattr_t attr;
+   if (posix_spawnattr_init(&attr) != 0) {
+      if (pfd[0] >= 0) close(pfd[0]);
+      if (pfd[1] >= 0) close(pfd[1]);
+      return -1;
+   }
+   sigset_t empty_mask, def_sigs;
+   sigemptyset(&empty_mask);
+   sigemptyset(&def_sigs);
+   sigaddset(&def_sigs, SIGHUP);
+   sigaddset(&def_sigs, SIGINT);
+   sigaddset(&def_sigs, SIGQUIT);
+   sigaddset(&def_sigs, SIGPIPE);
+   sigaddset(&def_sigs, SIGTERM);
+   sigaddset(&def_sigs, SIGCHLD);
+   posix_spawnattr_setsigmask(&attr, &empty_mask);
+   posix_spawnattr_setsigdefault(&attr, &def_sigs);
+   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+   pid_t pid = -1;
+   int spawn_err = -1;
+   /* Retry once if another thread closed a non-CLOEXEC fd while building file_actions. */
+   for (int attempt = 0; attempt < 2; attempt++) {
+      posix_spawn_file_actions_t fa;
+      if (posix_spawn_file_actions_init(&fa) != 0) {
+         spawn_err = ENOMEM;
+         break;
+      }
+      posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDWR, 0);
+      if (pfd[1] >= 0) {
+         posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+         posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+      } else {
+         posix_spawn_file_actions_adddup2(&fa, STDIN_FILENO, STDOUT_FILENO);
+         posix_spawn_file_actions_adddup2(&fa, STDIN_FILENO, STDERR_FILENO);
+      }
+      droidvm_bl_close_non_cloexec_fds(&fa, pfd[1]);
+      spawn_err = posix_spawn(&pid, argv[0], &fa, &attr, argv, environ);
+      posix_spawn_file_actions_destroy(&fa);
+      if (spawn_err != EBADF)
+         break;
+   }
+   posix_spawnattr_destroy(&attr);
+   if (pfd[1] >= 0) {
+      close(pfd[1]);
+      pfd[1] = -1;
+   }
+   if (spawn_err != 0 || pid <= 0) {
+      if (pfd[0] >= 0) close(pfd[0]);
+      return -1;
+   }
+
+   size_t got = 0;
+   uint64_t deadline_ns = droidvm_monotonic_ns() +
+      (uint64_t)DROIDVM_BL_CMD_TIMEOUT_MS * 1000000ull;
+   int status = 0;
+   int done = 0;
+
+   for (;;) {
+      droidvm_bl_drain_pipe(pfd[0], cap_buf, cap_sz, &got);
+      pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+         done = 1;
+         break;
+      }
+      if (w < 0 && errno != EINTR)
+         break;
+      if (droidvm_bl_stop_requested() || droidvm_monotonic_ns() >= deadline_ns) {
+         kill(pid, SIGKILL);
+         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+         break;
+      }
+      if (pfd[0] >= 0) {
+         struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
+         poll(&pf, 1, 10);
+      } else {
+         struct timespec sl = { 0, 10000000L };
+         nanosleep(&sl, NULL);
+      }
+   }
+
+   droidvm_bl_drain_pipe(pfd[0], cap_buf, cap_sz, &got);
+   if (pfd[0] >= 0)
+      close(pfd[0]);
+
+   return (done && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static const char *droidvm_bl_find_set_brightness_help(const char *buf)
+{
+   const char *p = buf;
+   size_t nlen = strlen("set-brightness");
+   while ((p = strstr(p, "set-brightness")) != NULL) {
+      int at_word_start = (p == buf || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n');
+      char after = p[nlen];
+      int at_word_end = (after == '\0' || after == ' ' || after == '\t' ||
+                         after == '\n' || after == '\r');
+      if (at_word_start && at_word_end)
+         return p;
+      p += nlen;
+   }
+   return NULL;
+}
+
+static void droidvm_bl_probe_cmd_caps(int *has_unit_pct, int *has_id)
+{
+   *has_unit_pct = 0;
+   *has_id = 0;
+
+   char buf[4096];
+   buf[0] = '\0';
+   char *argv[] = {
+      (char *)DROIDVM_BL_CMD_PATH,
+      (char *)"display",
+      (char *)"help",
+      NULL
+   };
+   /* Android ShellCommand.onHelp() often exits 255 (-1) while still printing help text. */
+   (void)droidvm_bl_spawn_cmd(argv, buf, sizeof(buf));
+   if (buf[0] == '\0')
+      return;
+
+   const char *sb = droidvm_bl_find_set_brightness_help(buf);
+   if (!sb)
+      return;
+
+   /* Restrict scan to the set-brightness command block (~400 bytes or next subcommand). */
+   const char *end = sb + strlen("set-brightness");
+   size_t scanned = 0;
+   while (*end && scanned < 400) {
+      if (end[0] == '\n' && end[1] == ' ' && end[2] == ' ' &&
+          end[3] != '\0' && end[3] != ' ')
+         break;
+      end++;
+      scanned++;
+   }
+
+   size_t blen = (size_t)(end - sb);
+   char block[448];
+   if (blen >= sizeof(block))
+      blen = sizeof(block) - 1;
+   memcpy(block, sb, blen);
+   block[blen] = '\0';
+
+   if (strstr(block, "--unit") != NULL && strstr(block, "percentage") != NULL)
+      *has_unit_pct = 1;
+   if (strstr(block, "--id") != NULL)
+      *has_id = 1;
+}
+
+static int droidvm_bl_apply_android_cmd(int pct, int64_t max_val, int use_linear)
+{
+   if (access(DROIDVM_BL_CMD_PATH, X_OK) != 0)
+      return -1;
+
+   pthread_mutex_lock(&droidvm_bl_lock);
+   int probed = droidvm_bl_cmd_probed;
+   int has_unit = droidvm_bl_cmd_has_unit_pct;
+   int id_mode = droidvm_bl_cmd_needs_id;
+   pthread_mutex_unlock(&droidvm_bl_lock);
+
+   if (!probed) {
+      int u = 0, hid = 0;
+      droidvm_bl_probe_cmd_caps(&u, &hid);
+      pthread_mutex_lock(&droidvm_bl_lock);
+      if (!droidvm_bl_cmd_probed) {
+         droidvm_bl_cmd_probed = 1;
+         droidvm_bl_cmd_has_unit_pct = u;
+         /* Android 17 expects BRIGHTNESS as the first positional arg before --id / --unit. */
+         if (hid && droidvm_bl_cmd_needs_id == 0)
+            droidvm_bl_cmd_needs_id = 2;
+      }
+      has_unit = droidvm_bl_cmd_has_unit_pct;
+      id_mode = droidvm_bl_cmd_needs_id;
+      pthread_mutex_unlock(&droidvm_bl_lock);
+   }
+
+   char disp_id[16];
+   droidvm_bl_display_id(disp_id, sizeof(disp_id));
+
+   int wpct = pct < 1 ? 1 : (pct > 100 ? 100 : pct);
+   char pctbuf[16];
+   snprintf(pctbuf, sizeof(pctbuf), "%d", wpct);
+   double f = droidvm_bl_pct_to_linear(pct, max_val, use_linear);
+   char linbuf[24];
+   snprintf(linbuf, sizeof(linbuf), "%.4f", f);
+
+   /* Order attempts starting from the latched working --id convention (2 = after value). */
+   int modes[3];
+   if (id_mode == 2) {
+      modes[0] = 2; modes[1] = 0; modes[2] = 1;
+   } else if (id_mode == 1) {
+      modes[0] = 1; modes[1] = 2; modes[2] = 0;
+   } else {
+      modes[0] = 0; modes[1] = 2; modes[2] = 1;
+   }
+
+   /* Try --unit percentage first when supported, then fall back to bare linear float. */
+   int pass_count = has_unit ? 2 : 1;
+   for (int p = 0; p < pass_count; p++) {
+      int try_unit = (p == 0 && has_unit) ? 1 : 0;
+      const char *val = try_unit ? pctbuf : linbuf;
+      for (int i = 0; i < 3; i++) {
+         if (droidvm_bl_stop_requested())
+            return -1;
+         int m = modes[i];
+         char *argv[10];
+         int k = 0;
+         argv[k++] = (char *)DROIDVM_BL_CMD_PATH;
+         argv[k++] = (char *)"display";
+         argv[k++] = (char *)"set-brightness";
+         if (m == 1) {
+            argv[k++] = (char *)"--id";
+            argv[k++] = disp_id;
+            if (try_unit) {
+               argv[k++] = (char *)"--unit";
+               argv[k++] = (char *)"percentage";
+            }
+         }
+         argv[k++] = (char *)val;
+         if (m == 2) {
+            argv[k++] = (char *)"--id";
+            argv[k++] = disp_id;
+         }
+         if (m != 1 && try_unit) {
+            argv[k++] = (char *)"--unit";
+            argv[k++] = (char *)"percentage";
+         }
+         argv[k] = NULL;
+
+         if (droidvm_bl_spawn_cmd(argv, NULL, 0) == 0) {
+            if (m != id_mode || try_unit != has_unit) {
+               pthread_mutex_lock(&droidvm_bl_lock);
+               droidvm_bl_cmd_needs_id = m;
+               droidvm_bl_cmd_has_unit_pct = try_unit;
+               pthread_mutex_unlock(&droidvm_bl_lock);
+            }
+            return 0;
+         }
+      }
+   }
+   return -1;
+}
+#else
+static int droidvm_bl_apply_android_cmd(int pct, int64_t max_val, int use_linear)
+{
+   (void)pct;
+   (void)max_val;
+   (void)use_linear;
+   return -1;
+}
+#endif
+
+static void droidvm_bl_write_sysfs(const char *path, int64_t max_val, int pct, int use_linear)
+{
+   if (!path || path[0] == '\0' || max_val <= 0)
+      return;
+   double lin = droidvm_bl_pct_to_linear(pct, max_val, use_linear);
+   int64_t raw = (int64_t)llround(lin * (double)max_val);
+   if (raw < 1)
+      raw = 1;
+   if (raw > max_val)
+      raw = max_val;
+
+   int fd = open(path, O_WRONLY | O_CLOEXEC);
+   if (fd < 0)
+      return;
+   char buf[32];
+   int len = snprintf(buf, sizeof(buf), "%lld\n", (long long)raw);
+   if (len > 0 && (size_t)len < sizeof(buf)) {
+      ssize_t ignored = write(fd, buf, (size_t)len);
+      (void)ignored;
+   }
+   close(fd);
+}
+
+static void *droidvm_bl_worker_main(void *arg)
+{
+   (void)arg;
+   for (;;) {
+      pthread_mutex_lock(&droidvm_bl_lock);
+      while (droidvm_bl_pending_pct < 0 && !droidvm_bl_stop)
+         pthread_cond_wait(&droidvm_bl_cond, &droidvm_bl_lock);
+      if (droidvm_bl_stop) {
+         pthread_mutex_unlock(&droidvm_bl_lock);
+         break;
+      }
+
+      /* Coalesce rapid Windows slider drags cleanly with cancellable cond wait. */
+      int pct = droidvm_bl_pending_pct;
+      droidvm_bl_pending_pct = -1;
+      droidvm_bl_cond_wait_ms_locked(DROIDVM_BL_DEBOUNCE_MS);
+      if (droidvm_bl_stop) {
+         pthread_mutex_unlock(&droidvm_bl_lock);
+         break;
+      }
+      if (droidvm_bl_pending_pct >= 0) {
+         pct = droidvm_bl_pending_pct;
+         droidvm_bl_pending_pct = -1;
+      }
+
+      char path[PATH_MAX], power_path[PATH_MAX];
+      snprintf(path, sizeof(path), "%s", droidvm_bl_cur_path);
+      snprintf(power_path, sizeof(power_path), "%s", droidvm_bl_power_path);
+      int64_t max_val = droidvm_bl_max;
+
+      const char *sock_env = getenv("DROIDVM_BRIGHTNESS_SOCK");
+      char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+      sock_path[0] = '\0';
+      if (sock_env && sock_env[0] != '\0' && strlen(sock_env) < sizeof(sock_path))
+         snprintf(sock_path, sizeof(sock_path), "%s", sock_env);
+
+      int focused = droidvm_bl_is_focused();
+      int use_linear = droidvm_bl_use_linear();
+      if (!focused || droidvm_bl_panel_is_off(path, power_path)) {
+         droidvm_bl_settling = 0;
+         pthread_mutex_unlock(&droidvm_bl_lock);
+         continue;
+      }
+
+      droidvm_bl_settling = 1;
+      droidvm_bl_last_set_pct = pct;
+      droidvm_bl_last_set_raw = -1;
+      pthread_mutex_unlock(&droidvm_bl_lock);
+
+      int applied = -1;
+      if (sock_path[0] != '\0') {
+         applied = droidvm_bl_apply_sock(sock_path, pct);
+      } else {
+         applied = droidvm_bl_apply_android_cmd(pct, max_val, use_linear);
+         if (applied != 0)
+            droidvm_bl_write_sysfs(path, max_val, pct, use_linear);
+      }
+
+      /* Wait for DisplayPowerController's brightness ramp to settle so we never latch an
+       * intermediate ramp step into droidvm_bl_last_set_raw. Wake immediately on new BRS or stop. */
+      uint64_t apply_done_ns = droidvm_monotonic_ns();
+      uint64_t deadline_ns = apply_done_ns + (uint64_t)DROIDVM_BL_RAMP_SETTLE_MS * 1000000ull;
+      int64_t prev_raw = -1;
+      int prev_ok = 0;
+      if (path[0] != '\0') {
+         int64_t v = 0;
+         if (droidvm_read_sysfs_i64(path, &v) == 0) {
+            prev_raw = v;
+            prev_ok = 1;
+         }
+      }
+
+      pthread_mutex_lock(&droidvm_bl_lock);
+      while (!droidvm_bl_stop && droidvm_bl_pending_pct < 0 && path[0] != '\0') {
+         droidvm_bl_cond_wait_ms_locked(DROIDVM_BL_RAMP_POLL_MS);
+         if (droidvm_bl_stop || droidvm_bl_pending_pct >= 0)
+            break;
+
+         pthread_mutex_unlock(&droidvm_bl_lock);
+         int64_t cur_raw = -1;
+         int cur_ok = (droidvm_read_sysfs_i64(path, &cur_raw) == 0);
+         uint64_t now_ns = droidvm_monotonic_ns();
+         pthread_mutex_lock(&droidvm_bl_lock);
+
+         if (droidvm_bl_stop || droidvm_bl_pending_pct >= 0)
+            break;
+         if ((now_ns - apply_done_ns) >= (uint64_t)DROIDVM_BL_RAMP_MIN_WAIT_MS * 1000000ull &&
+             cur_ok && prev_ok && cur_raw == prev_raw) {
+            prev_raw = cur_raw;
+            break;
+         }
+         if (now_ns >= deadline_ns) {
+            if (cur_ok) {
+               prev_raw = cur_raw;
+               prev_ok = 1;
+            }
+            break;
+         }
+         prev_raw = cur_raw;
+         prev_ok = cur_ok;
+      }
+
+      if (!droidvm_bl_stop && droidvm_bl_pending_pct < 0) {
+         if ((sock_path[0] != '\0' || path[0] == '\0') && applied != 0)
+            droidvm_bl_last_set_pct = -1;
+         else if (applied == 0 || path[0] != '\0')
+            droidvm_bl_last_set_raw = prev_ok ? prev_raw : -1;
+         droidvm_bl_settling = 0;
+      }
+      pthread_mutex_unlock(&droidvm_bl_lock);
+   }
+   return NULL;
+}
+
+static void droidvm_bl_cleanup(void)
+{
+   pthread_t tid;
+   int join = 0;
+
+   pthread_mutex_lock(&droidvm_bl_lock);
+   if (droidvm_bl_worker_started) {
+      __atomic_store_n(&droidvm_bl_stop, 1, __ATOMIC_RELEASE);
+      if (droidvm_bl_cond_ready)
+         pthread_cond_broadcast(&droidvm_bl_cond);
+      tid = droidvm_bl_worker_tid;
+      droidvm_bl_worker_started = 0;
+      join = 1;
+   }
+   pthread_mutex_unlock(&droidvm_bl_lock);
+
+   if (join)
+      pthread_join(tid, NULL);
+
+   pthread_mutex_lock(&droidvm_bl_lock);
+   __atomic_store_n(&droidvm_bl_stop, 0, __ATOMIC_RELEASE);
+   droidvm_bl_pending_pct = -1;
+   droidvm_bl_last_set_pct = -1;
+   droidvm_bl_last_set_raw = -1;
+   droidvm_bl_settling = 0;
+   droidvm_bl_scanned = 0;
+   droidvm_bl_cur_path[0] = '\0';
+   droidvm_bl_power_path[0] = '\0';
+   droidvm_bl_max = 0;
+   droidvm_bl_cmd_probed = 0;
+   droidvm_bl_cmd_has_unit_pct = 0;
+   droidvm_bl_cmd_needs_id = 0;
+   if (droidvm_bl_cond_ready) {
+      pthread_cond_destroy(&droidvm_bl_cond);
+      droidvm_bl_cond_ready = 0;
+   }
+   pthread_mutex_unlock(&droidvm_bl_lock);
+}
+
+static void droidvm_handle_brightness_caps(uint32_t version, void *caps)
+{
+   if (!caps || drm_renderer_capset(NULL) < sizeof(struct droidvm_brightness_caps))
+      return;
+
+   struct droidvm_brightness_caps out;
+   memset(&out, 0, sizeof(out));
+   out.magic = DROIDVM_BRIGHTNESS_MAGIC;
+
+   if (!droidvm_bl_env_enabled()) {
+      memcpy(caps, &out, sizeof(out));
+      return;
+   }
+
+   pthread_mutex_lock(&droidvm_bl_lock);
+   droidvm_bl_cond_init_locked();
+   droidvm_bl_scan_locked();
+
+   const char *sock_env = getenv("DROIDVM_BRIGHTNESS_SOCK");
+   char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+   sock_path[0] = '\0';
+   size_t sock_len = sock_env ? strlen(sock_env) : 0;
+   int has_sock = (sock_len > 0 && sock_len < sizeof(sock_path));
+   if (has_sock)
+      memcpy(sock_path, sock_env, sock_len + 1);
+   int has_cmd = (DROIDVM_HAVE_POSIX_SPAWN && access(DROIDVM_BL_CMD_PATH, X_OK) == 0);
+   int has_sysfs = (droidvm_bl_cur_path[0] != '\0' && droidvm_bl_max > 0);
+   int use_linear = droidvm_bl_use_linear();
+   out.supported = (has_sock || has_cmd || has_sysfs) ? 1u : 0u;
+   out.raw_max = (droidvm_bl_max > 0) ? (uint32_t)droidvm_bl_max : 0u;
+
+   int64_t raw = 0;
+   int raw_ok = (has_sysfs && droidvm_read_sysfs_i64(droidvm_bl_cur_path, &raw) == 0);
+   if (raw_ok && raw >= 0)
+      out.raw_current = (uint32_t)raw;
+
+   int have_pct = 0;
+   if ((version & 0xFFFFFF00u) == DROIDVM_BRIGHTNESS_SET_PREFIX) {
+      int pct = (int)(version & 0xFFu);
+      if (pct > 100)
+         pct = 100;
+      if (out.supported && droidvm_bl_is_focused() &&
+          !droidvm_bl_panel_is_off(droidvm_bl_cur_path, droidvm_bl_power_path)) {
+         out.current_pct = (uint32_t)pct;
+         droidvm_bl_pending_pct = pct;
+         droidvm_bl_last_set_pct = pct;
+         droidvm_bl_settling = 1;
+         if (!droidvm_bl_worker_started) {
+            if (pthread_create(&droidvm_bl_worker_tid, NULL, droidvm_bl_worker_main, NULL) == 0)
+               droidvm_bl_worker_started = 1;
+            else {
+               droidvm_bl_pending_pct = -1;
+               droidvm_bl_settling = 0;
+               droidvm_bl_last_set_pct = -1;
+            }
+         }
+         if (droidvm_bl_worker_started)
+            pthread_cond_signal(&droidvm_bl_cond);
+         have_pct = 1;
+      }
+   }
+
+   if (!have_pct && droidvm_bl_last_set_pct >= 0 &&
+       (droidvm_bl_settling || droidvm_bl_pending_pct >= 0)) {
+      out.current_pct = (uint32_t)droidvm_bl_last_set_pct;
+      have_pct = 1;
+   }
+
+   if (!have_pct && has_sock) {
+      /* Release droidvm_bl_lock before blocking socket I/O so concurrent BRS/cleanup never stall. */
+      pthread_mutex_unlock(&droidvm_bl_lock);
+      uint32_t sock_pct = 0;
+      int sock_ok = droidvm_bl_query_sock_pct(sock_path, &sock_pct);
+      pthread_mutex_lock(&droidvm_bl_lock);
+      if (droidvm_bl_last_set_pct >= 0 &&
+          (droidvm_bl_settling || droidvm_bl_pending_pct >= 0)) {
+         out.current_pct = (uint32_t)droidvm_bl_last_set_pct;
+         have_pct = 1;
+      } else if (sock_ok == 0) {
+         droidvm_bl_last_set_pct = -1;
+         out.current_pct = sock_pct;
+         have_pct = 1;
+      }
+   }
+
+   if (!have_pct) {
+      int64_t tol = droidvm_bl_max > 0 ? (droidvm_bl_max / 200) : 1;
+      if (tol < 1)
+         tol = 1;
+      int64_t diff = (raw_ok && droidvm_bl_last_set_raw >= 0)
+         ? (raw >= droidvm_bl_last_set_raw ? raw - droidvm_bl_last_set_raw
+                                            : droidvm_bl_last_set_raw - raw)
+         : 0;
+      if (droidvm_bl_last_set_pct >= 0 &&
+          (!raw_ok || droidvm_bl_last_set_raw < 0 || diff <= tol)) {
+         out.current_pct = (uint32_t)droidvm_bl_last_set_pct;
+      } else if (raw_ok && droidvm_bl_max > 0) {
+         droidvm_bl_last_set_pct = -1;
+         out.current_pct = droidvm_bl_raw_to_pct(raw, droidvm_bl_max, use_linear);
+      } else {
+         out.current_pct = 50u;
+      }
+   }
+   pthread_mutex_unlock(&droidvm_bl_lock);
+
+   memcpy(caps, &out, sizeof(out));
+}
 #endif
 
 void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
@@ -351,6 +1355,11 @@ void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
 #if defined(__linux__) && defined(ENABLE_DRM)
       if (version == DROIDVM_THERMAL_CAPSET_MAGIC) {
          droidvm_fill_thermal_caps(caps);
+         break;
+      }
+      if (version == DROIDVM_BRIGHTNESS_GET_MAGIC ||
+          (version & 0xFFFFFF00u) == DROIDVM_BRIGHTNESS_SET_PREFIX) {
+         droidvm_handle_brightness_caps(version, caps);
          break;
       }
 #endif
@@ -967,6 +1976,10 @@ void virgl_renderer_cleanup(UNUSED void *cookie)
       vrend_winsys_cleanup();
 
    drm_renderer_fini();
+
+#if defined(__linux__) && defined(ENABLE_DRM)
+   droidvm_bl_cleanup();
+#endif
 
    memset(&state, 0, sizeof(state));
 }

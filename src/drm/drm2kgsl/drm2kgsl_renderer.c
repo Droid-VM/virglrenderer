@@ -122,6 +122,7 @@ static uint64_t g_va_size;
 static uint64_t g_chip_id;
 static unsigned kgsl_retire_delay_ms(void);
 static uint32_t g_gpu_id;
+static uint32_t g_max_freq;
 static uint32_t g_gmem_size;
 static uint64_t g_gmem_base;
 static uint32_t g_highest_bank_bit;
@@ -375,11 +376,11 @@ static struct {
  * An iPadOS render server at 2048x2732 held 1.8 of a 2GB slice at an idle home
  * screen, and the next BO its turnip made found no range: the device was lost.
  * A guest runs 5-15 GPU contexts at once; 32 leaves room and doubles the slice. */
-#define KGSL_VA_MAX_SLICES 64
+#define KGSL_VA_MAX_SLICES 128
 #define KGSL_VA_SLICES     32
 #define KGSL_VA_SLICE_MIN  (2ull << 30)
 static pthread_mutex_t g_va_slices_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_va_slices_used; /* bitmask; bit i = slice i in use */
+static uint64_t g_va_slices_used[KGSL_VA_MAX_SLICES / 64]; /* bitmask; bit i = slice i in use */
 static uint64_t g_va_slice_size;  /* per-context slice size (set at init) */
 static unsigned g_va_nslices;     /* number of slices carved (<= KGSL_VA_MAX_SLICES) */
 
@@ -411,6 +412,7 @@ struct kgsl_object {
    bool exportable : 1;
    bool is_shm     : 1; /* backing is a memfd (SHM blob) vs an imported dmabuf */
    bool arena_backed : 1;
+   bool pending_dmabuf_import : 1;
    /* GUEST-ALLOC: the guest owns the pages.  GEM_NEW only records iova/size/flags; the object
     * has no mem_id and no backing until get_blob() receives the VMM's dma-buf over those same
     * guest pages.  This inverts the host-allocating path, where the object is complete before
@@ -522,6 +524,16 @@ struct kgsl_context {
    /* Chosen once at context creation so submissions cannot change mode if the
     * process environment is modified later. */
    bool use_wait_timestamp;
+
+   /* WAIT_FENCE fast-path state. The handler queries the retired timestamp
+    * instead of sleeping in WAITTIMESTAMP_CTXTID; if this kernel does not
+    * implement that query we must not re-issue a failing ioctl on every guest
+    * poll (~250/s), so the failure is latched here and the bounded fallback is
+    * used for the rest of the context's life. */
+   bool wait_fence_readts_unsupported;
+   uint64_t wait_fence_readts_calls;
+   uint64_t wait_fence_readts_ready;
+   uint64_t wait_fence_fallback_calls;
 
    struct msm_shmem *shmem;
 
@@ -814,10 +826,12 @@ kgsl_pwr_on_submit(int fd, uint32_t ctx_id)
       rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
       g_pwr_win_start_ns = now;
       g_pwr_win_subs = 0;
-   } else if (elapsed > 0) {
-      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
    } else {
-      rate = 0;
+      /* Divide by the full 250 ms window while accumulating so a 2-IB DWM
+       * repaint burst a few ms after window reset does not compute >250/s and
+       * false-trigger PWR_MAX on idle desktop.  Real 3D workloads still trip
+       * enter immediately once enough submits land inside the 250 ms window. */
+      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / KGSL_PWR_WIN_NS);
    }
 
    was_hot = g_pwr_hot;
@@ -894,9 +908,10 @@ kgsl_va_slice_claim(void)
 
    pthread_mutex_lock(&g_va_slices_lock);
    for (unsigned i = 0; i < g_va_nslices; i++) {
-      if (!(g_va_slices_used & (1ull << i))) {
-         idx = i;
-         g_va_slices_used |= 1ull << i;
+      uint64_t bit = 1ull << (i & 63u);
+      if (!(g_va_slices_used[i >> 6] & bit)) {
+         idx = (int)i;
+         g_va_slices_used[i >> 6] |= bit;
          break;
       }
    }
@@ -908,11 +923,11 @@ kgsl_va_slice_claim(void)
 static void
 kgsl_va_slice_release(struct kgsl_context *kctx)
 {
-   if (kctx->va_slice_idx < 0)
+   if (kctx->va_slice_idx < 0 || (unsigned)kctx->va_slice_idx >= KGSL_VA_MAX_SLICES)
       return;
 
    pthread_mutex_lock(&g_va_slices_lock);
-   g_va_slices_used &= ~(1ull << kctx->va_slice_idx);
+   g_va_slices_used[(unsigned)kctx->va_slice_idx >> 6] &= ~(1ull << ((unsigned)kctx->va_slice_idx & 63u));
    pthread_mutex_unlock(&g_va_slices_lock);
    kctx->va_slice_idx = -1;
 }
@@ -1205,6 +1220,34 @@ kgsl_import_dmabuf(int fd, int dmabuf_fd, uint32_t kgsl_flags)
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
 #endif
+
+static pthread_mutex_t g_udmabuf_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_udmabuf_fd = -1;
+
+static int
+kgsl_get_udmabuf_fd(void)
+{
+   int fd = p_atomic_read(&g_udmabuf_fd);
+   if (fd >= 0)
+      return fd;
+
+   pthread_mutex_lock(&g_udmabuf_lock);
+   fd = p_atomic_read(&g_udmabuf_fd);
+   if (fd < 0) {
+      int opened = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+      if (opened >= 0) {
+         p_atomic_set(&g_udmabuf_fd, opened);
+         fd = opened;
+      } else {
+         int saved_errno = errno;
+         pthread_mutex_unlock(&g_udmabuf_lock);
+         errno = saved_errno;
+         return -1;
+      }
+   }
+   pthread_mutex_unlock(&g_udmabuf_lock);
+   return fd;
+}
 /*
  * Allocate BO backing store that crosvm's GuestAccept share can actually pin.
  *
@@ -1276,7 +1319,7 @@ kgsl_alloc_thp_bo(int fd, uint64_t size, uint32_t kgsl_flags, int *out_dmabuf)
     * same non-movable reserve folio, so the BO stays zero-copy.  KGSL's dma_buf
     * attachment holds a ref to the udmabuf, so its fd can close after import.
     */
-   int udev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+   int udev = kgsl_get_udmabuf_fd();
    if (udev < 0) {
       drm_err("open /dev/udmabuf failed: %s", strerror(errno));
       close(memfd);
@@ -1289,7 +1332,6 @@ kgsl_alloc_thp_bo(int fd, uint64_t size, uint32_t kgsl_flags, int *out_dmabuf)
       .size = map_size,
    };
    int udmabuf = ioctl(udev, UDMABUF_CREATE, &uc);
-   close(udev);
    if (udmabuf < 0) {
       drm_err("UDMABUF_CREATE failed: %s", strerror(errno));
       close(memfd);
@@ -1314,7 +1356,7 @@ kgsl_alloc_thp_bo(int fd, uint64_t size, uint32_t kgsl_flags, int *out_dmabuf)
 static int
 kgsl_arena_window(uint64_t offset, uint64_t size)
 {
-   int udev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+   int udev = kgsl_get_udmabuf_fd();
    if (udev < 0) {
       drm_err("open /dev/udmabuf failed: %s", strerror(errno));
       return -1;
@@ -1326,7 +1368,6 @@ kgsl_arena_window(uint64_t offset, uint64_t size)
       .size = size,
    };
    int udmabuf = ioctl(udev, UDMABUF_CREATE, &uc);
-   close(udev);
    if (udmabuf < 0) {
       drm_err("UDMABUF_CREATE(arena off=0x%" PRIx64 " fd_off=0x%" PRIx64
               " size=0x%" PRIx64 ") failed: %s",
@@ -1550,6 +1591,25 @@ kgsl_object_create(uint32_t mem_id, int dmabuf_fd, uint32_t flags,
    return obj;
 }
 
+/* Attachment keeps the dma-buf alive. A context that only opens a shared
+ * resource need not establish a GPU mapping until it uses the object. */
+static bool
+kgsl_finish_dmabuf_import(struct kgsl_context *kctx, struct kgsl_object *obj)
+{
+   if (!obj->pending_dmabuf_import)
+      return true;
+
+   obj->mem_id = kgsl_import_dmabuf(kctx->base.fd, obj->dmabuf_fd, 0);
+   if (!obj->mem_id)
+      return false;
+
+   obj->base.handle = obj->mem_id;
+   obj->pending_dmabuf_import = false;
+   if (kgsl_diag_enabled())
+      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
+   return true;
+}
+
 static struct kgsl_object *
 kgsl_object_from_res_id(struct kgsl_context *kctx, uint32_t res_id)
 {
@@ -1574,6 +1634,12 @@ kgsl_renderer_free_object(struct drm_context *dctx, struct drm_object *dobj)
    /* Note: no explicit VBO unbind here (see kgsl_ccmd_gem_set_iova) — a bind
     * holds its own reference on the child, so pages stay mapped for any
     * in-flight submit until the guest reuses the VA. */
+
+   if (obj->pending_dmabuf_import) {
+      close(obj->dmabuf_fd);
+      free(obj);
+      return;
+   }
 
    /* Paged arena BO: bookkeeping + the stitched host view only. */
    if (!obj->mem_id) {
@@ -1677,6 +1743,7 @@ kgsl_msm_param(struct kgsl_context *kctx, uint32_t param)
    switch (param) {
    case MSM_PARAM_GPU_ID:      return g_gpu_id;
    case MSM_PARAM_CHIP_ID:     return g_chip_id;
+   case MSM_PARAM_MAX_FREQ:    return g_max_freq;
    case MSM_PARAM_GMEM_SIZE:   return g_gmem_size;
    case MSM_PARAM_GMEM_BASE:   return g_gmem_base;
    case MSM_PARAM_VA_START:    return kctx->va_slice_base;
@@ -1685,7 +1752,12 @@ kgsl_msm_param(struct kgsl_context *kctx, uint32_t param)
    case MSM_PARAM_HIGHEST_BANK_BIT: return g_highest_bank_bit;
    case MSM_PARAM_UCHE_TRAP_BASE:   return g_uche_trap_base;
    case MSM_PARAM_TIMESTAMP: {
-      /* Best-effort GPU timestamp; not all guests query this. */
+      /* Report a monotonic 19.2 MHz counter matching Adreno's always-on timer
+       * so freedreno GL_ARB_timer_query / glGetInteger64v(GL_TIMESTAMP) work. */
+      struct timespec ts;
+      if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+         return ((uint64_t)ts.tv_sec * 19200000ULL) +
+                ((uint64_t)ts.tv_nsec * 192ULL / 10000ULL);
       return 0;
    }
    default:
@@ -2215,6 +2287,9 @@ kgsl_ccmd_gem_set_iova(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
          goto out_error;
    }
 
+   if (!kgsl_finish_dmabuf_import(kctx, obj))
+      goto out_error;
+
    /* Paged arena BOs: re-stitch the same runs at the new iova (old ranges
     * stay until overwritten, per the no-unbind rule). */
    if (!obj->mem_id) {
@@ -2241,6 +2316,9 @@ out_error:
 static int
 kgsl_map_object(struct kgsl_context *kctx, struct kgsl_object *obj)
 {
+   if (!kgsl_finish_dmabuf_import(kctx, obj))
+      return -ENOMEM;
+
    if (obj->map)
       return 0;
 
@@ -3019,6 +3097,26 @@ kgsl_ccmd_submitqueue_query(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
    return 0;
 }
 
+/* The nctx-retire-delay-ms diagnostic for a polled fence: one KGSL has retired is retired for the guest only once the delay
+ * has passed since a poll first saw it. */
+static int
+kgsl_retire_delayed(int ret, uint32_t queue, uint32_t ts)
+{
+   const unsigned delay_ms = kgsl_retire_delay_ms();
+   if (ret || !delay_ms)
+      return ret;
+
+   static uint32_t seen_ts, seen_queue;
+   static uint64_t seen_ns;
+   const uint64_t now = kgsl_stream_now_ns();
+   if (seen_ts != ts || seen_queue != queue) {
+      seen_ts = ts;
+      seen_queue = queue;
+      seen_ns = now;
+   }
+   return now - seen_ns < delay_ms * 1000000ull ? -ETIMEDOUT : 0;
+}
+
 static int
 kgsl_ccmd_wait_fence(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
 {
@@ -3029,36 +3127,83 @@ kgsl_ccmd_wait_fence(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
    if (!rsp)
       return -ENOMEM;
 
-   /* Non-blocking poll (timeout 0): the guest polls if not yet signaled, so we
-    * never stall the single-threaded host.  KGSL returns 0 when the GPU has
-    * passed the timestamp, or -ETIMEDOUT / -EDEADLK otherwise; both are
-    * reported verbatim.
+   /* Never stall the single-threaded host: the guest polls if the fence is not
+    * yet signaled, so this handler must always return promptly.
+    *
+    * DroidVM_F: timeout 0 is NOT a non-blocking poll here -- KGSL treats a zero
+    * timeout as "wait indefinitely", which is exactly what we observed on the
+    * tablet: a WAIT_FENCE ccmd entered the dispatcher and never came back
+    * (round-trip probe: "CCMD enter WAIT_FENCE ... n=49" with no matching
+    * handler_done), wedging the guest VM.
+    *
+    * DroidVM_F2 (this change): even a 1ms timeout costs the host real time --
+    * the guest polls WAIT_FENCE ~250x/s, and the ioctl's own tail in the probe
+    * was p99 = max = 8004us, i.e. it does not honour 1ms on this kernel.  Under
+    * bursty submission (measured up to 2895 submits/s) that turns into seconds
+    * of host backlog, which the guest then waits out as multi-second stalls.
+    *
+    * So query first: KGSL_TIMESTAMP_RETIRED via READTIMESTAMP_CTXTID is a plain
+    * read (no wait) and tells us exactly whether the GPU passed the timestamp,
+    * which is the same condition WAITTIMESTAMP waits for.  Not retired => report
+    * -ETIMEDOUT immediately (guest re-polls after its backoff, same semantics as
+    * before) instead of sleeping in the kernel.  If the kernel rejects that
+    * ioctl we cache the failure once and keep the old bounded path, so this can
+    * never make the machine worse than it was.
     */
    if (kgsl_stream_check_enabled())
       kgsl_stream_check_verify(dctx, kctx);
 
+   const uint32_t ts = kgsl_queue_timestamp(kctx, req->queue_id, req->fence);
+
+   if (!kctx->wait_fence_readts_unsupported) {
+      struct kgsl_cmdstream_readtimestamp_ctxtid read = {
+         .context_id = req->queue_id,
+         .type = KGSL_TIMESTAMP_RETIRED,
+         .timestamp = 0,
+      };
+
+      if (!kgsl_ioctl(dctx->fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &read)) {
+         kctx->wait_fence_readts_calls++;
+
+         if (read.timestamp >= ts) {
+            kctx->wait_fence_readts_ready++;
+            rsp->ret = kgsl_retire_delayed(0, req->queue_id, ts);
+         } else {
+            rsp->ret = -ETIMEDOUT;
+         }
+
+         if ((kctx->wait_fence_readts_calls & 4095) == 0) {
+            drm_log("wait_fence: nonblocking readts calls=%" PRIu64 " ready=%" PRIu64
+                    " notready=%" PRIu64 " (guest re-polls; host never sleeps)",
+                    kctx->wait_fence_readts_calls, kctx->wait_fence_readts_ready,
+                    kctx->wait_fence_readts_calls - kctx->wait_fence_readts_ready);
+         }
+
+         return 0;
+      }
+
+      kctx->wait_fence_readts_unsupported = true;
+      drm_log("wait_fence: READTIMESTAMP_CTXTID unavailable (%s); "
+              "falling back to the bounded 1ms WAITTIMESTAMP path",
+              strerror(errno));
+   }
+
+   kctx->wait_fence_fallback_calls++;
+   if ((kctx->wait_fence_fallback_calls & 1023) == 0) {
+      drm_log("wait_fence: bounded fallback in use, calls=%" PRIu64,
+              kctx->wait_fence_fallback_calls);
+   }
+
    struct kgsl_device_waittimestamp_ctxtid wait = {
       .context_id = req->queue_id,
-      .timestamp = kgsl_queue_timestamp(kctx, req->queue_id, req->fence),
-      .timeout = 0,
+      .timestamp = ts,
+      .timeout = 1,
    };
 
    rsp->ret = kgsl_ioctl(dctx->fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait)
                  ? -errno
                  : 0;
-   if (rsp->ret == 0 && kgsl_retire_delay_ms()) {
-      /* Retired for KGSL: for the guest only once the delay has passed since this poll first saw it. */
-      static uint32_t seen_ts, seen_queue;
-      static uint64_t seen_ns;
-      struct timespec now_ts;
-      clock_gettime(CLOCK_MONOTONIC, &now_ts);
-      uint64_t now = (uint64_t)now_ts.tv_sec * NSEC_PER_SEC + now_ts.tv_nsec;
-      if (seen_ts != wait.timestamp || seen_queue != wait.context_id) {
-         seen_ts = wait.timestamp; seen_queue = wait.context_id; seen_ns = now;
-      }
-      if (now - seen_ns < (uint64_t)kgsl_retire_delay_ms() * 1000000ull)
-         rsp->ret = -ETIMEDOUT;
-   }
+   rsp->ret = kgsl_retire_delayed(rsp->ret, wait.context_id, wait.timestamp);
    return 0;
 }
 
@@ -3170,34 +3315,21 @@ kgsl_renderer_attach_resource(struct virgl_context *vctx, struct virgl_resource 
       return;
    }
 
-   /* Import an externally-created dmabuf (another context, or the display) so
-    * this context can reference it.  Its iova arrives later via GEM_SET_IOVA.
-    */
-   uint32_t mem_id = kgsl_import_dmabuf(dctx->fd, fd, 0);
-   if (!mem_id) {
-      close(fd);
-      return;
-   }
-
-   if (kgsl_diag_enabled())
-      p_atomic_inc(&g_kgsl_diag.stats.dmabuf_imports);
-
    off_t size = lseek(fd, 0, SEEK_END);
    if (size < 0) {
       drm_err("lseek failed: %s", strerror(errno));
-      kgsl_free_gpuobj(dctx->fd, mem_id);
       close(fd);
       return;
    }
 
    struct kgsl_object *nobj =
-      kgsl_object_create(mem_id, fd, 0, size, ALIGN_POT(size, getpagesize()));
+      kgsl_object_create(0, fd, 0, size, ALIGN_POT(size, getpagesize()));
    if (!nobj) {
-      kgsl_free_gpuobj(dctx->fd, mem_id);
       close(fd);
       return;
    }
 
+   nobj->pending_dmabuf_import = true;
    drm_context_object_set_res_id(dctx, &nobj->base, res->res_id);
 }
 
@@ -3844,6 +3976,21 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
                     sizeof(g_uche_trap_base)))
       g_uche_trap_base = 0x1fffffffff000ull; /* known hardcoded fallback */
 
+   /* Read host Adreno max GPU clock so guests (e.g. Mesa freedreno) see a
+    * non-zero MSM_PARAM_MAX_FREQ and enable GL_ARB_timer_query (OpenGL 4.6). */
+   g_max_freq = 0;
+   {
+      FILE *fp = fopen("/sys/class/kgsl/kgsl-3d0/max_gpuclk", "r");
+      if (fp) {
+         unsigned long long hz = 0;
+         if (fscanf(fp, "%llu", &hz) == 1 && hz > 0 && hz <= UINT32_MAX)
+            g_max_freq = (uint32_t)hz;
+         fclose(fp);
+      }
+      if (!g_max_freq)
+         g_max_freq = 1000000000u; /* 1 GHz fallback */
+   }
+
    /* Reserve the one global VBO covering the guest VA range and report its
     * base/size as va_start/va_size.  Keep it (and an fd to keep KGSL's
     * per-process memory alive) for the whole renderer lifetime; every context
@@ -3882,6 +4029,7 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
    capset->u.msm.va_start = g_va_start;
    capset->u.msm.va_size = g_va_size;
    capset->u.msm.gpu_id = g_gpu_id;
+   capset->u.msm.max_freq = g_max_freq;
    capset->u.msm.gmem_size = g_gmem_size;
    capset->u.msm.gmem_base = g_gmem_base;
    capset->u.msm.chip_id = g_chip_id;
@@ -3889,6 +4037,14 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
    capset->u.msm.uche_trap_base = g_uche_trap_base;
    capset->u.msm.has_preemption = VIRTGPU_CAP_BOOL_FALSE;
    capset->u.msm.has_raytracing = VIRTGPU_CAP_BOOL_FALSE;
+   /* Host udmabuf entries require host-page-aligned offsets and lengths. */
+   const long backing_page = sysconf(_SC_PAGESIZE);
+   _Static_assert(offsetof(struct virgl_renderer_capset_drm, u.msm.backing_page_tag) == 112,
+                  "guest backing capability wire offset");
+   if (backing_page == 4096 || backing_page == 16384 || backing_page == 65536) {
+      capset->u.msm.backing_page_tag = 0x31475042; /* BPG1 */
+      capset->u.msm.backing_page_size = backing_page;
+   }
 
    drm_log("gpu_id=%u chip_id=0x%" PRIx64 " va_start=0x%" PRIx64
            " va_size=0x%" PRIx64 " gmem_size=%u hbb=%u",
@@ -3907,10 +4063,26 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
     * allocate into. */
    {
       unsigned want = KGSL_VA_SLICES;
+      const char *env_slices = getenv("DRM2KGSL_VA_SLICES");
+      if (env_slices && env_slices[0] >= '0' && env_slices[0] <= '9') {
+         char *end = NULL;
+         errno = 0;
+         unsigned long parsed = strtoul(env_slices, &end, 10);
+         if (errno == 0 && end != env_slices && *end == '\0' && parsed >= 1) {
+            if (parsed > KGSL_VA_MAX_SLICES)
+               parsed = KGSL_VA_MAX_SLICES;
+            want = (unsigned)parsed;
+         }
+      }
       uint64_t slice = g_va_size / want;
+      /* Align slice size down to 2 MiB so every va_slice_base stays page/2 MiB aligned
+       * even for non-power-of-2 slice counts (e.g., 48/60/96) and never hits BIND_RANGES EINVAL. */
+      slice &= ~((1ull << 21) - 1);
       if (slice < KGSL_VA_SLICE_MIN) {
          slice = KGSL_VA_SLICE_MIN;
          want = (unsigned)(g_va_size / slice);
+         if (want > KGSL_VA_MAX_SLICES)
+            want = KGSL_VA_MAX_SLICES;
       }
       if (want == 0) {
          drm_log("VA range 0x%" PRIx64 " too small for even one %lluGB slice",

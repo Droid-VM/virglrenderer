@@ -73,6 +73,7 @@ struct vrend_resource {
 
    GLuint tbo_tex_id;/* tbos have two ids to track */
    bool y_0_top;
+   bool guest_2d_dirty;
 
    /* used for keeping track of multisampled renderbuffer for
     * GL_EXT_multisampled_render_to_texture. */

@@ -374,10 +374,17 @@ static struct {
  * its process gets, and a compositor maps every client's surfaces into its own.
  * An iPadOS render server at 2048x2732 held 1.8 of a 2GB slice at an idle home
  * screen, and the next BO its turnip made found no range: the device was lost.
- * A guest runs 5-15 GPU contexts at once; 32 leaves room and doubles the slice. */
-#define KGSL_VA_MAX_SLICES 128
-#define KGSL_VA_SLICES     32
-#define KGSL_VA_SLICE_MIN  (2ull << 30)
+ * A Windows 11 desktop (DWM, Explorer, Shell hosts, browser, Electron apps,
+ * Settings, Task Manager, UAC) routinely exceeds 32 concurrent contexts (especially
+ * with two DRM contexts per D3D11 device).  When the VBO is large enough to keep
+ * every slice at >= KGSL_VA_SLICE_TARGET (3 GB, comfortably above the 1.8 GB
+ * iPadOS idle compositor footprint), scale the default slice count up to
+ * KGSL_VA_SLICES (64) instead of capping at 32. */
+#define KGSL_VA_MAX_SLICES    128
+#define KGSL_VA_SLICES        64
+#define KGSL_VA_SLICES_BASE   32
+#define KGSL_VA_SLICE_TARGET  (3ull << 30)
+#define KGSL_VA_SLICE_MIN     (2ull << 30)
 static pthread_mutex_t g_va_slices_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_va_slices_used[KGSL_VA_MAX_SLICES / 64]; /* bitmask; bit i = slice i in use */
 static uint64_t g_va_slice_size;  /* per-context slice size (set at init) */
@@ -3743,13 +3750,15 @@ drm2kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
       return -ENOTSUP;
    }
 
-   /* Derive slice geometry from the VBO KGSL actually granted.  Aim for
-    * KGSL_VA_SLICES slices, but keep each slice >=
-    * KGSL_VA_SLICE_MIN so a small VBO trades context count for a usable
-    * per-context VA budget rather than handing turnip a slice too small to
-    * allocate into. */
+   /* Derive slice geometry from the VBO KGSL actually granted.  Start from
+    * KGSL_VA_SLICES_BASE (32), scaling up to KGSL_VA_SLICES (64) when the VBO
+    * is large enough to give each context at least KGSL_VA_SLICE_TARGET (3 GB),
+    * and always keep each slice >= KGSL_VA_SLICE_MIN (2 GB). */
    {
-      unsigned want = KGSL_VA_SLICES;
+      unsigned want = KGSL_VA_SLICES_BASE;
+      uint64_t target_slices = g_va_size / KGSL_VA_SLICE_TARGET;
+      if (target_slices > want)
+         want = target_slices > KGSL_VA_SLICES ? KGSL_VA_SLICES : (unsigned)target_slices;
       const char *env_slices = getenv("DRM2KGSL_VA_SLICES");
       if (env_slices && env_slices[0] >= '0' && env_slices[0] <= '9') {
          char *end = NULL;
